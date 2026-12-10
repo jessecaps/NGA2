@@ -34,11 +34,11 @@ module simulation
    public :: simulation_init,simulation_run,simulation_final
 
    !> Private work arrays
+   real(WP), dimension(:,:,:,:), allocatable :: SR,vort,acc
    real(WP), dimension(:,:,:),   allocatable :: resU,resV,resW
-   real(WP), dimension(:,:,:),   allocatable :: Ui,Vi,Wi,rho0,dRHOdt
+   real(WP), dimension(:,:,:),   allocatable :: Ui,Vi,Wi,Ui_old,Vi_old,Wi_old,rho0,dRHOdt
    real(WP), dimension(:,:,:),   allocatable :: srcUlp,srcVlp,srcWlp
    real(WP), dimension(:,:,:),   allocatable :: tmp1,tmp2,tmp3
-   real(WP), dimension(:,:,:,:), allocatable :: SR
 
    !> Max timestep size for LPT
    real(WP) :: lp_dt,lp_dt_max
@@ -49,6 +49,9 @@ module simulation
    !> Channel forcing
    real(WP) :: Ubulk,Wbulk
    real(WP) :: meanU,meanW
+
+   !> Choose whether to solve fluid or not
+   logical :: solve_fluid
 
    !> Event for post-processing
    type(event) :: ppevt
@@ -139,6 +142,9 @@ module simulation
 
        ! Allocate work arrays
        allocate_work_arrays: block
+         allocate(vort    (1:3,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
+         allocate(acc     (1:3,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
+         allocate(SR      (1:6,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_)) 
          allocate(dRHOdt  (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(resU    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(resV    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
@@ -149,8 +155,10 @@ module simulation
          allocate(Ui      (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(Vi      (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(Wi      (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
+         allocate(Ui_old  (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
+         allocate(Vi_old  (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
+         allocate(Wi_old  (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(rho0    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
-         allocate(SR    (6,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(tmp1    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(tmp2    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(tmp3    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
@@ -172,8 +180,8 @@ module simulation
          call param_read('Particle diameter',dp)
          ! Get number of particles from the input
          call param_read('Number of particles',np)
-         ! Set filter scale to 3.5*dx
-         lp%filter_width=3.5_WP*cfg%min_meshsize
+         ! Set filter scale
+         lp%filter_width=3.0_WP*dp
          ! Maximum timestep size used for particles
          call param_read('Particle timestep size',lp_dt_max,default=huge(1.0_WP))
          lp_dt=lp_dt_max
@@ -187,8 +195,8 @@ module simulation
                overlap=.true.
                do while(overlap)
                   lp%p(i)%pos=[random_uniform(lp%cfg%x(lp%cfg%imin)+0.5_WP*dp,lp%cfg%x(lp%cfg%imax+1)-0.5_WP*dp),&
-                       &       random_uniform(lp%cfg%y(lp%cfg%jmin)+0.5_WP*dp,lp%cfg%y(lp%cfg%jmin)+0.5_WP*lp%cfg%yL),&
-                       &       random_uniform(lp%cfg%z(lp%cfg%kmin),lp%cfg%z(lp%cfg%kmax+1))]
+                       &       random_uniform(lp%cfg%y(lp%cfg%jmin)+0.5_WP*dp,lp%cfg%y(lp%cfg%jmin)+0.75_WP*lp%cfg%yL),&
+                       &       random_uniform(lp%cfg%z(lp%cfg%kmin)+0.5_WP*dp,lp%cfg%z(lp%cfg%kmax+1)-0.5_WP*dp)]
                   if (lp%cfg%nz.eq.1) lp%p(i)%pos(3)=lp%cfg%zm(lp%cfg%kmin_)
                   overlap=.false.
                   check: do j=1,i-1
@@ -247,6 +255,8 @@ module simulation
       ! Initialize our velocity field
       initialize_velocity: block
         use param, only: param_read
+        ! If generating a bed of particles, don't solve the fluid
+        call param_read('Solve fluid',solve_fluid,default=.true.)
         ! Zero initial field
         fs%U=0.0_WP; fs%V=0.0_WP; fs%W=0.0_WP
         ! Initialize velocity based on specified bulk
@@ -327,10 +337,13 @@ module simulation
          call lptfile%add_column(lp%ncol,'Collision number')
          call lptfile%add_column(lp%Umin,'Particle Umin')
          call lptfile%add_column(lp%Umax,'Particle Umax')
+         call lptfile%add_column(lp%Umean,'Particle Umean')
          call lptfile%add_column(lp%Vmin,'Particle Vmin')
          call lptfile%add_column(lp%Vmax,'Particle Vmax')
+         call lptfile%add_column(lp%Vmean,'Particle Vmean')
          call lptfile%add_column(lp%Wmin,'Particle Wmin')
          call lptfile%add_column(lp%Wmax,'Particle Wmax')
+         call lptfile%add_column(lp%Wmean,'Particle Wmean')
          call lptfile%write()
          ! Create CFL monitor
          cflfile=monitor(fs%cfg%amRoot,'cfl')
@@ -364,12 +377,9 @@ module simulation
 
      end subroutine simulation_init
 
-     !To Do - Particle settling
-
-
-   !> Time integrate our problem
-   subroutine simulation_run
-     implicit none
+     !> Time integrate our problem
+     subroutine simulation_run
+       implicit none
      
       ! Perform time integration
      do while (.not.time%done())
@@ -378,6 +388,14 @@ module simulation
          call fs%get_cfl(time%dt,time%cfl)
          call time%adjust_dt()
          call time%increment()
+
+         ! Remember old Ui
+         store_old_vel: block
+           resU=fs%U; resV=fs%V; resW=fs%W
+           fs%U=fs%Uold; fs%V=fs%Vold; fs%W=fs%Wold
+           call fs%interp_vel(Ui_old,Vi_old,Wi_old)
+           fs%U=resU; fs%V=resV; fs%W=resW
+         end block store_old_vel
 
          ! Remember old density, velocity, and momentum
          fs%RHOold=fs%RHO
@@ -389,16 +407,19 @@ module simulation
          lpt: block
            integer :: i
            real(WP) :: dt_done,mydt,cfl
-           ! 'Glue' particles to bottom wall
-           do i=1,lp%np_
-              if (lp%p(i)%pos(2).lt.lp%cfg%y(lp%cfg%jmin)+0.51_WP*lp%p(i)%d) then
-                 lp%p(i)%id=-1
-                 lp%p(i)%vel=0.0_WP
-                 lp%p(i)%angVel=0.0_WP
-              end if
-           end do
            ! Get fluid stress
+           resU=0.0_WP; resV=0.0_WP; resW=0.0_WP
            call fs%get_div_stress(resU,resV,resW)
+           ! Get vorticity
+           call fs%get_vorticity(vort)
+           ! Get fluid acceleration
+           call fs%get_ugradu(acc)
+           call fs%interp_vel(Ui,Vi,Wi)
+           if (time%dtold.gt.0.0_WP) then
+              acc(1,:,:,:)=acc(1,:,:,:)+(Ui-Ui_old)/time%dtold
+              acc(2,:,:,:)=acc(2,:,:,:)+(Vi-Vi_old)/time%dtold
+              acc(3,:,:,:)=acc(3,:,:,:)+(Wi-Wi_old)/time%dtold
+           end if
            ! Zero-out LPT source terms
            srcUlp=0.0_WP; srcVlp=0.0_WP; srcWlp=0.0_WP
            ! Sub-iteratore
@@ -406,17 +427,28 @@ module simulation
            if (cfl.gt.0.0_WP) lp_dt=min(lp_dt*time%cflmax/cfl,lp_dt_max)
            dt_done=0.0_WP
            do while (dt_done.lt.time%dtmid)
-              ! Decide the timestep size
-              mydt=min(lp_dt,time%dtmid-dt_done)
-              ! Advance particles
-              call lp%advance_verlet(dt=mydt,U=fs%U,V=fs%V,W=fs%W,rho=rho0,visc=fs%visc,stress_x=resU,stress_y=resV,stress_z=resW,&
-                   srcU=tmp1,srcV=tmp2,srcW=tmp3,collide=.true.)
-              srcUlp=srcUlp+tmp1
-              srcVlp=srcVlp+tmp2
-              srcWlp=srcWlp+tmp3
-              ! Increment
-              dt_done=dt_done+mydt
+            ! Decide the timestep size
+            mydt=min(lp_dt,time%dtmid-dt_done)
+            ! Collide and advance particles
+            call lp%advance(dt=mydt,U=fs%U,V=fs%V,W=fs%W,rho=rho0,visc=fs%visc,&
+            &               stress_x=resU         ,stress_y=resV         ,stress_z=resW         ,&
+            &               acc_x   =acc (1,:,:,:),acc_y   =acc (2,:,:,:),acc_z   =acc (3,:,:,:),&
+            &               vort_x  =vort(1,:,:,:),vort_y  =vort(2,:,:,:),vort_z  =vort(3,:,:,:),&
+            &               srcU=tmp1,srcV=tmp2,srcW=tmp3)
+            srcUlp=srcUlp+tmp1
+            srcVlp=srcVlp+tmp2
+            srcWlp=srcWlp+tmp3
+             ! 'Glue' particles to bottom wall
+           do i=1,lp%np_
+              if (lp%p(i)%pos(2).lt.lp%cfg%y(lp%cfg%jmin)+0.51_WP*lp%p(i)%d) then
+                 lp%p(i)%id=-1
+                 lp%p(i)%vel=0.0_WP
+                 lp%p(i)%angVel=0.0_WP
+              end if
            end do
+            ! Increment
+            dt_done=dt_done+mydt
+         end do
            ! Update density based on particle volume fraction
            fs%RHO=rho*(1.0_WP-lp%VF)
            dRHOdt=(fs%RHO-fs%RHOold)/time%dtmid
@@ -425,13 +457,15 @@ module simulation
          ! Turbulence modeling
          sgs_modeling: block
            use sgsmodel_class, only: dynamic_smag
-           call fs%get_strainrate(SR)
-           call sgs%get_visc(type=dynamic_smag,dt=time%dtold,rho=rho0,Ui=Ui,Vi=Vi,Wi=Wi,SR=SR)
-           fs%visc=visc+sgs%visc
+           if (solve_fluid) then
+              call fs%get_strainrate(SR)
+              call sgs%get_visc(type=dynamic_smag,dt=time%dtold,rho=rho0,Ui=Ui,Vi=Vi,Wi=Wi,SR=SR)
+              fs%visc=visc+sgs%visc
+           end if
          end block sgs_modeling
 
          ! Perform sub-iterations
-         do while (time%it.le.time%itmax)
+         do while (time%it.le.time%itmax.and.solve_fluid)
 
           ! Build mid-time velocity and momentum
           fs%U=0.5_WP*(fs%U+fs%Uold); fs%rhoU=0.5_WP*(fs%rhoU+fs%rhoUold)
@@ -505,7 +539,6 @@ module simulation
           call fs%rho_multiply()
           call fs%apply_bcond(time%tmid,time%dtmid)
 
-
           ! Solve Poisson equation
           call fs%correct_mfr(drhodt=dRHOdt)
           call fs%get_div(drhodt=dRHOdt)
@@ -570,7 +603,7 @@ module simulation
       ! timetracker
 
       ! Deallocate work arrays
-    deallocate(resU,resV,resW,srcUlp,srcVlp,srcWlp,Ui,Vi,Wi,dRHOdt,SR,tmp1,tmp2,tmp3)
+    deallocate(resU,resV,resW,srcUlp,srcVlp,srcWlp,Ui,Vi,Wi,Ui_old,Vi_old,Wi_old,dRHOdt,SR,vort,acc,tmp1,tmp2,tmp3)
 
    end subroutine simulation_final
 
