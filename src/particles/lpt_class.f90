@@ -813,30 +813,28 @@ contains
 
       ! Advance velocity based on old force and position based on mid-velocity
       do i=1,this%np_
-         if (this%p(i)%id.eq.0) cycle
+         if (this%p(i)%id.le.0) cycle
          ! Moment of inertia per unit mass
          Ip=0.1_WP*this%p(i)%d**2
          ! Half-step velocity
          this%p(i)%vel   =this%p(i)%vel   +0.5_WP*dt*(this%p(i)%Afluid+this%p(i)%Acol+this%gravity)
          this%p(i)%angVel=this%p(i)%angVel+0.5_WP*dt*(this%p(i)%Tcol/Ip)
          ! Full-step position update
-         if (this%p(i)%id.ne.-1) then
-            this%p(i)%pos=this%p(i)%pos+dt*this%p(i)%vel
-            ! Correct the position to take into account periodicity
-            if (this%cfg%xper) this%p(i)%pos(1)=this%cfg%x(this%cfg%imin)+modulo(this%p(i)%pos(1)-this%cfg%x(this%cfg%imin),this%cfg%xL)
-            if (this%cfg%yper) this%p(i)%pos(2)=this%cfg%y(this%cfg%jmin)+modulo(this%p(i)%pos(2)-this%cfg%y(this%cfg%jmin),this%cfg%yL)
-            if (this%cfg%zper) this%p(i)%pos(3)=this%cfg%z(this%cfg%kmin)+modulo(this%p(i)%pos(3)-this%cfg%z(this%cfg%kmin),this%cfg%zL)
-            ! Handle particles that have left the domain
-            if (this%p(i)%pos(1).lt.this%cfg%x(this%cfg%imin).or.this%p(i)%pos(1).gt.this%cfg%x(this%cfg%imax+1)) this%p(i)%flag=1
-            if (this%p(i)%pos(2).lt.this%cfg%y(this%cfg%jmin).or.this%p(i)%pos(2).gt.this%cfg%y(this%cfg%jmax+1)) this%p(i)%flag=1
-            if (this%p(i)%pos(3).lt.this%cfg%z(this%cfg%kmin).or.this%p(i)%pos(3).gt.this%cfg%z(this%cfg%kmax+1)) this%p(i)%flag=1
-            ! Relocalize the particle
-            this%p(i)%ind=this%cfg%get_ijk_global(this%p(i)%pos,this%p(i)%ind)
-            ! Count removed particles
-            if (this%p(i)%flag.eq.1) then
-               this%np_out=this%np_out+1
-               this%vp_out=this%vp_out+Pi/6.0_WP*this%p(i)%d**3
-            end if
+         this%p(i)%pos=this%p(i)%pos+dt*this%p(i)%vel
+         ! Correct the position to take into account periodicity
+         if (this%cfg%xper) this%p(i)%pos(1)=this%cfg%x(this%cfg%imin)+modulo(this%p(i)%pos(1)-this%cfg%x(this%cfg%imin),this%cfg%xL)
+         if (this%cfg%yper) this%p(i)%pos(2)=this%cfg%y(this%cfg%jmin)+modulo(this%p(i)%pos(2)-this%cfg%y(this%cfg%jmin),this%cfg%yL)
+         if (this%cfg%zper) this%p(i)%pos(3)=this%cfg%z(this%cfg%kmin)+modulo(this%p(i)%pos(3)-this%cfg%z(this%cfg%kmin),this%cfg%zL)
+         ! Handle particles that have left the domain
+         if (this%p(i)%pos(1).lt.this%cfg%x(this%cfg%imin).or.this%p(i)%pos(1).gt.this%cfg%x(this%cfg%imax+1)) this%p(i)%flag=1
+         if (this%p(i)%pos(2).lt.this%cfg%y(this%cfg%jmin).or.this%p(i)%pos(2).gt.this%cfg%y(this%cfg%jmax+1)) this%p(i)%flag=1
+         if (this%p(i)%pos(3).lt.this%cfg%z(this%cfg%kmin).or.this%p(i)%pos(3).gt.this%cfg%z(this%cfg%kmax+1)) this%p(i)%flag=1
+         ! Relocalize the particle
+         this%p(i)%ind=this%cfg%get_ijk_global(this%p(i)%pos,this%p(i)%ind)
+         ! Count removed particles
+         if (this%p(i)%flag.eq.1) then
+            this%np_out=this%np_out+1
+            this%vp_out=this%vp_out+Pi/6.0_WP*this%p(i)%d**3
          end if
       end do
 
@@ -865,8 +863,10 @@ contains
          ! Moment of inertia per unit mass
          Ip=0.1_WP*this%p(i)%d**2
          ! Advance with Verlet scheme
-         this%p(i)%vel   =this%p(i)%vel   +0.5_WP*dt*(this%p(i)%Afluid+this%p(i)%Acol+this%gravity)
-         this%p(i)%angVel=this%p(i)%angVel+0.5_WP*dt*(this%p(i)%Tcol/Ip)
+         if (this%p(i)%id.gt.0) then
+            this%p(i)%vel   =this%p(i)%vel   +0.5_WP*dt*(this%p(i)%Afluid+this%p(i)%Acol+this%gravity)
+            this%p(i)%angVel=this%p(i)%angVel+0.5_WP*dt*(this%p(i)%Tcol/Ip)
+         end if
          ! Send source term back to the mesh
          dmom=dt*this%p(i)%Afluid*this%rho*Pi/6.0_WP*this%p(i)%d**3
          if (this%cfg%nx.gt.1.and.present(srcU)) call this%cfg%set_scalar(Sp=-dmom(1),pos=this%p(i)%pos,i0=this%p(i)%ind(1),j0=this%p(i)%ind(2),k0=this%p(i)%ind(3),S=srcU,bc='n')
@@ -1862,49 +1862,49 @@ contains
       ! Recycle to remove duplicate particles
       call this%recycle()
    end subroutine sync
-   
-   
+
+
    !> Share particles across processor boundaries
    subroutine share(this,nover)
-      use mpi_f08
-      use messager, only: warn,die
-      implicit none
-      class(lpt), intent(inout) :: this
-      integer, optional :: nover
-      type(part), dimension(:), allocatable :: tosend
-      type(part), dimension(:), allocatable :: torecv
-      integer :: n,no,nsend,nrecv
-      type(MPI_Status) :: status
-      integer :: isrc,idst,ierr
-      
-      ! Check overlap size
-      if (present(nover)) then
-         no=nover
-         if (no.gt.this%cfg%no) then
-            call warn('[lpt_class share] Specified overlap is larger than that of cfg - reducing no')
-            no=this%cfg%no
-         else if (no.le.0) then
-            call die('[lpt_class share] Specified overlap cannot be less or equal to zero')
-         end if
-      else
-         no=1
-      end if
-      
-      ! Clean up ghost array
-      call this%resize_ghost(n=0); this%ng_=0
-      
-      ! Share ghost particles in -x (no ghosts are sent here)
-      nsend=0
-      do n=1,this%np_
-         if (this%p(n)%ind(1).lt.this%cfg%imin_+no) nsend=nsend+1
-      end do
-      allocate(tosend(nsend))
-      nsend=0
-      do n=1,this%np_
-         if (this%p(n)%ind(1).lt.this%cfg%imin_+no) then
-            nsend=nsend+1
-            tosend(nsend)=this%p(n)
-            if (this%cfg%xper.and.tosend(nsend)%ind(1).lt.this%cfg%imin+no) then
+     use mpi_f08
+     use messager, only: warn,die
+     implicit none
+     class(lpt), intent(inout) :: this
+     integer, optional :: nover
+     type(part), dimension(:), allocatable :: tosend
+     type(part), dimension(:), allocatable :: torecv
+     integer :: n,no,nsend,nrecv
+     type(MPI_Status) :: status
+     integer :: isrc,idst,ierr
+
+     ! Check overlap size
+     if (present(nover)) then
+        no=nover
+        if (no.gt.this%cfg%no) then
+           call warn('[lpt_class share] Specified overlap is larger than that of cfg - reducing no')
+           no=this%cfg%no
+        else if (no.le.0) then
+           call die('[lpt_class share] Specified overlap cannot be less or equal to zero')
+        end if
+     else
+        no=1
+     end if
+
+     ! Clean up ghost array
+     call this%resize_ghost(n=0); this%ng_=0
+
+     ! Share ghost particles in -x (no ghosts are sent here)
+     nsend=0
+     do n=1,this%np_
+        if (this%p(n)%ind(1).lt.this%cfg%imin_+no) nsend=nsend+1
+     end do
+     allocate(tosend(nsend))
+     nsend=0
+     do n=1,this%np_
+        if (this%p(n)%ind(1).lt.this%cfg%imin_+no) then
+           nsend=nsend+1
+           tosend(nsend)=this%p(n)
+           if (this%cfg%xper.and.tosend(nsend)%ind(1).lt.this%cfg%imin+no) then
                tosend(nsend)%pos(1)=tosend(nsend)%pos(1)+this%cfg%xL
                tosend(nsend)%ind(1)=tosend(nsend)%ind(1)+this%cfg%nx
             end if
