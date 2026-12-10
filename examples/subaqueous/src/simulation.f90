@@ -451,7 +451,7 @@ module simulation
          end do
            ! Update density based on particle volume fraction
            fs%RHO=rho*(1.0_WP-lp%VF)
-           dRHOdt=(fs%RHO-fs%RHOold)/time%dtmid
+           !dRHOdt=(fs%RHO-fs%RHOold)/time%dtmid
          end block lpt
 
          ! Turbulence modeling
@@ -498,33 +498,45 @@ module simulation
           end block add_lpt_src
 
           ! Add body forcing
-            forcing: block
-               use mpi_f08,  only: MPI_SUM,MPI_ALLREDUCE
-               use parallel, only: MPI_REAL_WP
-               integer :: i,j,k,ierr
-               real(WP) :: myU,myUvol,myW,myWvol,Uvol,Wvol
-               myU=0.0_WP; myUvol=0.0_WP; myW=0.0_WP; myWvol=0.0_WP
-               do k=fs%cfg%kmin_,fs%cfg%kmax_
-                  do j=fs%cfg%jmin_,fs%cfg%jmax_
-                     do i=fs%cfg%imin_,fs%cfg%imax_
-                        if (fs%umask(i,j,k).eq.0) then
-                           myU   =myU   +fs%cfg%dxm(i)*fs%cfg%dy(j)*fs%cfg%dz(k)*(2.0_WP*fs%U(i,j,k)-fs%Uold(i,j,k))
-                           myUvol=myUvol+fs%cfg%dxm(i)*fs%cfg%dy(j)*fs%cfg%dz(k)
-                        end if
-                        if (fs%wmask(i,j,k).eq.0) then
-                           myW   =myW   +fs%cfg%dx(i)*fs%cfg%dy(j)*fs%cfg%dzm(k)*(2.0_WP*fs%W(i,j,k)-fs%Wold(i,j,k))
-                           myWvol=myWvol+fs%cfg%dx(i)*fs%cfg%dy(j)*fs%cfg%dzm(k)
-                        end if
-                     end do
+          forcing: block
+            use mpi_f08,  only: MPI_SUM,MPI_ALLREDUCE
+            use parallel, only: MPI_REAL_WP
+            integer :: i,j,k,ierr
+            real(WP) :: myU,myUvol,myW,myWvol,Uvol,Wvol
+            myU=0.0_WP; myUvol=0.0_WP; myW=0.0_WP; myWvol=0.0_WP
+            do k=fs%cfg%kmin_,fs%cfg%kmax_
+               do j=fs%cfg%jmin_,fs%cfg%jmax_
+                  do i=fs%cfg%imin_,fs%cfg%imax_
+                     if (fs%umask(i,j,k).eq.0) then
+                        myU   =myU   +fs%cfg%dxm(i)*fs%cfg%dy(j)*fs%cfg%dz(k)*(2.0_WP*fs%rhoU(i,j,k)-fs%rhoUold(i,j,k))
+                        myUvol=myUvol+fs%cfg%dxm(i)*fs%cfg%dy(j)*fs%cfg%dz(k)*sum(fs%itpr_x(:,i,j,k)*fs%RHO(i-1:i,j,k))
+                     end if
+                     if (fs%wmask(i,j,k).eq.0) then
+                        myW   =myW   +fs%cfg%dx(i)*fs%cfg%dy(j)*fs%cfg%dzm(k)*(2.0_WP*fs%rhoW(i,j,k)-fs%rhoWold(i,j,k))
+                        myWvol=myWvol+fs%cfg%dx(i)*fs%cfg%dy(j)*fs%cfg%dzm(k)*sum(fs%itpr_z(:,i,j,k)*fs%RHO(i,j,k-1:k))
+                     end if
                   end do
                end do
-               call MPI_ALLREDUCE(myUvol,Uvol ,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
-               call MPI_ALLREDUCE(myU   ,meanU,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr); meanU=meanU/Uvol
-               where (fs%umask.eq.0) resU=resU+fs%rho*(Ubulk-meanU)
-               call MPI_ALLREDUCE(myWvol,Wvol ,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
-               call MPI_ALLREDUCE(myW   ,meanW,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr); meanW=meanW/Wvol
-               where (fs%wmask.eq.0) resW=resW+fs%rho*(Wbulk-meanW)
-            end block forcing
+            end do
+            call MPI_ALLREDUCE(myUvol,Uvol ,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
+            call MPI_ALLREDUCE(myU   ,meanU,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr); meanU=meanU/Uvol
+            do k=fs%cfg%kmin_,fs%cfg%kmax_
+               do j=fs%cfg%jmin_,fs%cfg%jmax_
+                  do i=fs%cfg%imin_,fs%cfg%imax_
+                     if (fs%umask(i,j,k).eq.0) resU(i,j,k)=resU(i,j,k)+sum(fs%itpr_x(:,i,j,k)*fs%RHO(i-1:i,j,k))*(Ubulk-meanU)
+                  end do
+               end do
+            end do
+            call MPI_ALLREDUCE(myWvol,Wvol ,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
+            call MPI_ALLREDUCE(myW   ,meanW,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr); meanW=meanW/Wvol
+            do k=fs%cfg%kmin_,fs%cfg%kmax_
+               do j=fs%cfg%jmin_,fs%cfg%jmax_
+                  do i=fs%cfg%imin_,fs%cfg%imax_
+                     if (fs%wmask(i,j,k).eq.0) resW(i,j,k)=resW(i,j,k)+sum(fs%itpr_z(:,i,j,k)*fs%RHO(i,j,k-1:k))*(Wbulk-meanW)
+                  end do
+               end do
+            end do   
+          end block forcing
 
           ! Form implicit residuals
           call fs%solve_implicit(time%dtmid,resU,resV,resW)
