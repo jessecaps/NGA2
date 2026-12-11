@@ -34,7 +34,8 @@ module simulation
    public :: simulation_init,simulation_run,simulation_final
 
    !> Private work arrays
-   real(WP), dimension(:,:,:,:), allocatable :: SR,vort,acc
+   real(WP), dimension(:,:,:,:,:), allocatable :: gradU
+   real(WP), dimension(:,:,:,:), allocatable :: vort,acc
    real(WP), dimension(:,:,:),   allocatable :: resU,resV,resW
    real(WP), dimension(:,:,:),   allocatable :: Ui,Vi,Wi,Ui_old,Vi_old,Wi_old,rho0,dRHOdt
    real(WP), dimension(:,:,:),   allocatable :: srcUlp,srcVlp,srcWlp
@@ -65,45 +66,51 @@ module simulation
       use parallel,  only: MPI_REAL_WP
       implicit none
       integer :: iunit,ierr,i,j,k
-      real(WP), dimension(:), allocatable :: Uavg,Uavg_,vol,vol_
+      real(WP), dimension(:), allocatable :: Uavg,Uavg_,VFavg,VFavg_,vol,vol_
       character(len=str_medium) :: filename,timestamp
       ! Allocate vertical line storage
-      allocate(Uavg (fs%cfg%jmin:fs%cfg%jmax)); Uavg =0.0_WP
-      allocate(Uavg_(fs%cfg%jmin:fs%cfg%jmax)); Uavg_=0.0_WP
-      allocate(vol_ (fs%cfg%jmin:fs%cfg%jmax)); vol_ =0.0_WP
-      allocate(vol  (fs%cfg%jmin:fs%cfg%jmax)); vol  =0.0_WP
+      allocate(Uavg  (fs%cfg%jmin:fs%cfg%jmax)); Uavg =0.0_WP
+      allocate(Uavg_ (fs%cfg%jmin:fs%cfg%jmax)); Uavg_=0.0_WP
+      allocate(VFavg (fs%cfg%jmin:fs%cfg%jmax)); VFavg =0.0_WP
+      allocate(VFavg_(fs%cfg%jmin:fs%cfg%jmax)); VFavg_=0.0_WP
+      allocate(vol_  (fs%cfg%jmin:fs%cfg%jmax)); vol_ =0.0_WP
+      allocate(vol   (fs%cfg%jmin:fs%cfg%jmax)); vol  =0.0_WP
       ! Integrate all data over x and z
       do k=fs%cfg%kmin_,fs%cfg%kmax_
          do j=fs%cfg%jmin_,fs%cfg%jmax_
             do i=fs%cfg%imin_,fs%cfg%imax_
-               vol_(j) = vol_(j)+fs%cfg%vol(i,j,k)
-               Uavg_(j)=Uavg_(j)+fs%cfg%vol(i,j,k)*fs%U(i,j,k)
+               vol_(j)  =  vol_(j)+fs%cfg%vol(i,j,k)
+               VFavg_(j)=VFavg_(j)+fs%cfg%vol(i,j,k)*(1.0_WP-lp%VF(i,j,k))
+               Uavg_(j) = Uavg_(j)+fs%cfg%vol(i,j,k)*Ui(i,j,k)*(1.0_WP-lp%VF(i,j,k))
             end do
          end do
       end do
       ! All-reduce the data
-      call MPI_ALLREDUCE( vol_, vol,fs%cfg%ny,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
-      call MPI_ALLREDUCE(Uavg_,Uavg,fs%cfg%ny,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
+      call MPI_ALLREDUCE(  vol_,  vol,fs%cfg%ny,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
+      call MPI_ALLREDUCE(VFavg_,VFavg,fs%cfg%ny,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
+      call MPI_ALLREDUCE( Uavg_, Uavg,fs%cfg%ny,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
       do j=fs%cfg%jmin,fs%cfg%jmax
          if (vol(j).gt.0.0_WP) then
-            Uavg(j)=Uavg(j)/vol(j)
+            Uavg(j)=Uavg(j)/VFavg(j)
+            VFavg(j)=1.0_WP-VFavg(j)/vol(j)
          else
+            VFavg(j)=0.0_WP
             Uavg(j)=0.0_WP
          end if
       end do
       ! If root, print it out
       if (fs%cfg%amRoot) then
-         filename='Uavg_'
+         filename='stat1D_'
          write(timestamp,'(es12.5)') time%t
          open(newunit=iunit,file=trim(adjustl(filename))//trim(adjustl(timestamp)),form='formatted',status='replace',access='stream',iostat=ierr)
-         write(iunit,'(a12,3x,a12)') 'Height','Uavg'
+         write(iunit,'(a12,3x,a12,3x,a12)') 'Height','VFavg','Uavg'
          do j=fs%cfg%jmin,fs%cfg%jmax
-            write(iunit,'(es12.5,3x,es12.5)') fs%cfg%ym(j),Uavg(j)
+            write(iunit,'(es12.5,3x,es12.5,3x,es12.5)') fs%cfg%ym(j),VFavg(j),Uavg(j)
          end do
          close(iunit)
       end if
       ! Deallocate work arrays
-      deallocate(Uavg,Uavg_,vol,vol_)
+      deallocate(VFavg,VFavg_,Uavg,Uavg_,vol,vol_)
     end subroutine postproc_vel
 
 
@@ -142,9 +149,9 @@ module simulation
 
        ! Allocate work arrays
        allocate_work_arrays: block
+         allocate(gradU(1:3,1:3,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_)) 
          allocate(vort    (1:3,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(acc     (1:3,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
-         allocate(SR      (1:6,cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_)) 
          allocate(dRHOdt  (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(resU    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
          allocate(resV    (cfg%imino_:cfg%imaxo_,cfg%jmino_:cfg%jmaxo_,cfg%kmino_:cfg%kmaxo_))
@@ -169,7 +176,7 @@ module simulation
          use random, only: random_uniform
          use mathtools, only: Pi
          real(WP) :: dp
-         integer :: i,j,np
+         integer :: i,j,np,pcnt
          logical :: overlap
          ! Create solver
          lp=lpt(cfg=cfg,name='LPT')
@@ -206,7 +213,9 @@ module simulation
                      end if
                   end do check
                end do
-               !print *, real(i,WP)/real(np,WP)*100.0_WP,'%'
+               pcnt = int(real(i,WP)/real(np,WP)*100.0_WP)
+               if (mod(i,np/100).eq.0) print '(I3,A)', pcnt, '%'
+               print *, real(i,WP)/real(np,WP)*100.0_WP,'%'
                ! Give id
                lp%p(i)%id=int(i,8)
                ! Give zero velocity
@@ -449,17 +458,17 @@ module simulation
             ! Increment
             dt_done=dt_done+mydt
          end do
-           ! Update density based on particle volume fraction
-           fs%RHO=rho*(1.0_WP-lp%VF)
-           !dRHOdt=(fs%RHO-fs%RHOold)/time%dtmid
-         end block lpt
+         ! Update density based on particle volume fraction
+         fs%RHO=rho*(1.0_WP-lp%VF)
+         !dRHOdt=(fs%RHO-fs%RHOold)/time%dtmid
+       end block lpt
 
          ! Turbulence modeling
          sgs_modeling: block
-           use sgsmodel_class, only: dynamic_smag
+           use sgsmodel_class, only: dynamic_smag,vreman
            if (solve_fluid) then
-              call fs%get_strainrate(SR)
-              call sgs%get_visc(type=dynamic_smag,dt=time%dtold,rho=rho0,Ui=Ui,Vi=Vi,Wi=Wi,SR=SR)
+              call fs%get_gradu(gradU)
+              call sgs%get_visc(type=vreman,dt=time%dtold,rho=rho0,gradu=gradU)
               fs%visc=visc+sgs%visc
            end if
          end block sgs_modeling
@@ -615,7 +624,7 @@ module simulation
       ! timetracker
 
       ! Deallocate work arrays
-    deallocate(resU,resV,resW,srcUlp,srcVlp,srcWlp,Ui,Vi,Wi,Ui_old,Vi_old,Wi_old,dRHOdt,SR,vort,acc,tmp1,tmp2,tmp3)
+    deallocate(resU,resV,resW,srcUlp,srcVlp,srcWlp,Ui,Vi,Wi,Ui_old,Vi_old,Wi_old,dRHOdt,gradU,vort,acc,tmp1,tmp2,tmp3)
 
    end subroutine simulation_final
 
