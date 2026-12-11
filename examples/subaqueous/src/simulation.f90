@@ -215,7 +215,6 @@ module simulation
                end do
                pcnt = int(real(i,WP)/real(np,WP)*100.0_WP)
                if (mod(i,np/100).eq.0) print '(I3,A)', pcnt, '%'
-               print *, real(i,WP)/real(np,WP)*100.0_WP,'%'
                ! Give id
                lp%p(i)%id=int(i,8)
                ! Give zero velocity
