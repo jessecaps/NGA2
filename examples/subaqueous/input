@@ -1,35 +1,45 @@
 # Parallelization
-Partition :	4 1 1
+Partition :	8 1 1
 
 # Mesh definition
 Lx :	0.3072
 Ly :	0.0358
-Lz :	0.0768
-nx :	240
-ny :	28
-nz :	60
+Lz :	0.016!0.07687
+nx :	307
+ny :	34
+nz :	16
 
 # Fluid properties and velocity
+Solve fluid          : .true.
 Dynamic viscosity :   1e-3
 Density :             1000
-Ubulk : 0.301724137931034
+
+Ubulk : 0.120199600798403
 Wbulk : 0
 Perturbation : 0
-Gravity : 0 -4.2326016 0
+Gravity : 0 -0.536571267 0
 
 # Particle parameters
-Number of particles : 5000
+Number of particles : 54878!263412
 Particle density :  2500
-Particle diameter : 1e-3
-Particle timestep size : 5e-5
-Collision timescale : 7.5e-4
+Particle diameter : 0.001
+Particle timestep size : 1e-4
+Collision timescale : 30e-4
 Coefficient of restitution : 0.3
 Friction coefficient : 0.4
+Tangential stiffness ratio : 0.286
+Filter width : 0.002
 
 # Time integration
-Max timestep size : 1e-4
+Max timestep size : 5e-4
 Max cfl number :    0.9
+Max time : 9999999999
+
+# Restart
+Restart output period : 1.0
+! Restart from : 5.00000E+00
 
 # Ensight output
-Ensight output period :  100e-4
-Postproc output period : 100
+Ensight output period :  1000e-4
+Postproc output period : 10000e-4
+

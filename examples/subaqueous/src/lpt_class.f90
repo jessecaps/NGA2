@@ -20,11 +20,13 @@ module lpt_class
 
   !> I/O chunk size to read at a time
   integer, parameter :: part_chunk_size=1000  !< Read 1000 particles at a time before redistributing
+  integer, parameter :: MAX_COL=12            !< Maxmimum number of particle-particle collisions
 
   !> Basic particle object definition
   type :: part
      !> MPI_INTEGER8 data
      integer(kind=8) :: id                !< Particle ID
+     integer(kind=8), dimension(1:MAX_COL)  :: colId   !< Colliding neighbor particle ID
      !> MPI_DOUBLE_PRECISION data
      real(WP) :: d                        !< Particle diameter
      real(WP), dimension(3) :: pos        !< Particle center coordinates
@@ -34,13 +36,14 @@ module lpt_class
      real(WP), dimension(3) :: Acol       !< Collision acceleration
      real(WP), dimension(3) :: Tcol       !< Collision torque
      real(WP) :: dt                       !< Time step size for the particle
+     real(WP), dimension(3,MAX_COL) :: delta_t      !< Collision overlap
      !> MPI_INTEGER data
      integer , dimension(3) :: ind        !< Index of cell containing particle center
      integer  :: flag                     !< Control parameter (0=normal, 1=done->will be removed)
   end type part
   !> Number of blocks, block length, and block types in a particle
   integer, parameter                         :: part_nblock=3
-  integer           , dimension(part_nblock) :: part_lblock=[1,20,4]
+  integer           , dimension(part_nblock) :: part_lblock=[1+MAX_COL,20+3*MAX_COL,4]
   type(MPI_Datatype), dimension(part_nblock) :: part_tblock=[MPI_INTEGER8,MPI_DOUBLE_PRECISION,MPI_INTEGER]
   !> MPI_PART derived datatype and size
   type(MPI_Datatype) :: MPI_PART
@@ -84,6 +87,7 @@ module lpt_class
      real(WP) :: e_n=1.0_WP                              !< Normal restitution coefficient
      real(WP) :: e_w=1.0_WP                              !< Wall restitution coefficient
      real(WP) :: mu_f=0.0_WP                             !< Friction coefficient
+     real(WP) :: alpha=1.0_WP                            !< Stiffness ratio from Mindlin theory
      real(WP) :: clip_col=0.2_WP                         !< Maximum allowable overlap
      real(WP), dimension(:,:,:), allocatable :: xwall    !< Location in x of closest wall in x
      real(WP), dimension(:,:,:), allocatable :: ywall    !< Location in y of closest wall in y
@@ -342,13 +346,12 @@ contains
   end function constructor
   
 
-  !> Resolve collisional interaction between particles, walls, and an optional IB level set
+   !> Resolve collisional interaction between particles, walls, and an optional IB level set
    !> Requires tau_col, e_n, e_w and mu_f to be set beforehand
-   subroutine collide(this,dt,Gib)
+   subroutine collide(this,dt)
       implicit none
       class(lpt), intent(inout) :: this
       real(WP), intent(inout) :: dt  !< Timestep size over which to advance
-      real(WP), dimension(this%cfg%imino_:,this%cfg%jmino_:,this%cfg%kmino_:), intent(inout), optional :: Gib  !< Needs to be (imino_:imaxo_,jmino_:jmaxo_,kmino_:kmaxo_)
       integer, dimension(:,:,:), allocatable :: npic      !< Number of particle in cell
       integer, dimension(:,:,:,:), allocatable :: ipic    !< Index of particle in cell
       
@@ -408,11 +411,12 @@ contains
       collision_force: block
          use mpi_f08
          use mathtools, only: Pi,normalize,cross_product
-         integer :: i1,i2,ii,jj,kk,nn,ierr
+         integer :: i1,i2,ii,jj,kk,nn,id2,contact_slot,ierr
          real(WP) :: d1,m1,d2,m2,d12,m12,buf
          real(WP), dimension(3) :: r1,v1,w1,r2,v2,w2,n12
          real(WP) :: k_coeff,eta_coeff,k_coeff_w,eta_coeff_w
          logical :: hit
+         logical, dimension(MAX_COL) :: col_visited
          
          ! Reset collision counter
          this%ncol=0
@@ -428,6 +432,9 @@ contains
             
             ! Cycle if id<=0
             if (this%p(i1)%id.le.0) cycle collision
+
+            ! Reset
+            col_visited=.false.
             
             ! Store particle data
             r1=this%p(i1)%pos
@@ -442,38 +449,17 @@ contains
             d12=abs(this%xwall(this%p(i1)%ind(1),this%p(i1)%ind(2),this%p(i1)%ind(3))-this%p(i1)%pos(1))
             n12=[sign(1.0_WP,this%xwall(this%p(i1)%ind(1),this%p(i1)%ind(2),this%p(i1)%ind(3))-this%p(i1)%pos(1)),0.0_WP,0.0_WP]
             r2=d12*n12+r1
-            call col_force(this%p(i1),r1,v1,w1,d1,m1,r2,v2,w2,d2,m2,k_coeff_w,eta_coeff_w)
+            call col_force(this%p(i1),r1,v1,w1,d1,m1,0,r2,v2,w2,d2,m2,k_coeff_w,eta_coeff_w)
             ! Collide with walls in y
             d12=abs(this%ywall(this%p(i1)%ind(1),this%p(i1)%ind(2),this%p(i1)%ind(3))-this%p(i1)%pos(2))
             n12=[0.0_WP,sign(1.0_WP,this%ywall(this%p(i1)%ind(1),this%p(i1)%ind(2),this%p(i1)%ind(3))-this%p(i1)%pos(2)),0.0_WP]
             r2=d12*n12+r1
-            call col_force(this%p(i1),r1,v1,w1,d1,m1,r2,v2,w2,d2,m2,k_coeff_w,eta_coeff_w)
+            call col_force(this%p(i1),r1,v1,w1,d1,m1,0,r2,v2,w2,d2,m2,k_coeff_w,eta_coeff_w)
             ! Collide with walls in z
             d12=abs(this%zwall(this%p(i1)%ind(1),this%p(i1)%ind(2),this%p(i1)%ind(3))-this%p(i1)%pos(3))
             n12=[0.0_WP,0.0_WP,sign(1.0_WP,this%zwall(this%p(i1)%ind(1),this%p(i1)%ind(2),this%p(i1)%ind(3))-this%p(i1)%pos(3))]
             r2=d12*n12+r1
-            call col_force(this%p(i1),r1,v1,w1,d1,m1,r2,v2,w2,d2,m2,k_coeff_w,eta_coeff_w)
-            ! Collide with IB
-            if (present(Gib)) then
-               ib_col: block
-                 real(WP) :: dx,dy,dz
-                 real(WP), dimension(3) :: pos_p,pos_m
-                 ! Signed distance and outward IB normal nabla G/|nabla G| (from IB into fluid)
-                 d12=this%cfg%get_scalar(pos=this%p(i1)%pos,i0=this%p(i1)%ind(1),j0=this%p(i1)%ind(2),k0=this%p(i1)%ind(3),S=Gib,bc='n')
-                 dx=this%cfg%dx(this%p(i1)%ind(1)); dy=this%cfg%dy(this%p(i1)%ind(2)); dz=this%cfg%dz(this%p(i1)%ind(3))
-                 pos_p=[r1(1)+0.5_WP*dx,r1(2),r1(3)]; pos_m=[r1(1)-0.5_WP*dx,r1(2),r1(3)]
-                 n12(1)=(this%cfg%get_scalar(pos=pos_p,i0=this%p(i1)%ind(1),j0=this%p(i1)%ind(2),k0=this%p(i1)%ind(3),S=Gib,bc='n')-&
-                      this%cfg%get_scalar(pos=pos_m,i0=this%p(i1)%ind(1),j0=this%p(i1)%ind(2),k0=this%p(i1)%ind(3),S=Gib,bc='n'))/dx
-                 pos_p=[r1(1),r1(2)+0.5_WP*dy,r1(3)]; pos_m=[r1(1),r1(2)-0.5_WP*dy,r1(3)]
-                 n12(2)=(this%cfg%get_scalar(pos=pos_p,i0=this%p(i1)%ind(1),j0=this%p(i1)%ind(2),k0=this%p(i1)%ind(3),S=Gib,bc='n')-&
-                      this%cfg%get_scalar(pos=pos_m,i0=this%p(i1)%ind(1),j0=this%p(i1)%ind(2),k0=this%p(i1)%ind(3),S=Gib,bc='n'))/dy
-                 pos_p=[r1(1),r1(2),r1(3)+0.5_WP*dz]; pos_m=[r1(1),r1(2),r1(3)-0.5_WP*dz]
-                 n12(3)=(this%cfg%get_scalar(pos=pos_p,i0=this%p(i1)%ind(1),j0=this%p(i1)%ind(2),k0=this%p(i1)%ind(3),S=Gib,bc='n')-&
-                      this%cfg%get_scalar(pos=pos_m,i0=this%p(i1)%ind(1),j0=this%p(i1)%ind(2),k0=this%p(i1)%ind(3),S=Gib,bc='n'))/dz
-                 buf=norm2(n12)+epsilon(1.0_WP); n12=n12/buf; r2=r1-d12*n12
-                 call col_force(this%p(i1),r1,v1,w1,d1,m1,r2,v2,w2,d2,m2,k_coeff_w,eta_coeff_w)
-               end block ib_col
-            end if
+            call col_force(this%p(i1),r1,v1,w1,d1,m1,0,r2,v2,w2,d2,m2,k_coeff_w,eta_coeff_w)
             
             ! Collide with nearest neighbors
             hit=.false.
@@ -491,6 +477,7 @@ contains
                            w2=this%p(i2)%angVel
                            d2=this%p(i2)%d
                            m2=this%rho*Pi/6.0_WP*d2**3
+                           id2=this%p(i2)%id
                         else if (i2.lt.0) then
                            i2=-i2
                            r2=this%g(i2)%pos
@@ -498,13 +485,27 @@ contains
                            w2=this%g(i2)%angVel
                            d2=this%g(i2)%d
                            m2=this%rho*Pi/6.0_WP*d2**3
+                           id2=this%g(i2)%id
                         end if
                         ! Compute collision force
-                        call col_force(this%p(i1),r1,v1,w1,d1,m1,r2,v2,w2,d2,m2,k_coeff,eta_coeff,hit)
-                        if (hit) this%ncol=this%ncol+1
+                        call col_force(this%p(i1),r1,v1,w1,d1,m1,id2,r2,v2,w2,d2,m2,k_coeff,eta_coeff,hit,contact_slot)
+                        if (hit) then
+                           col_visited(contact_slot)=.true.
+                           this%ncol=this%ncol+1
+                        end if
                      end do
                   end do
                end do
+            end do
+
+            !---------------------------------------------------------
+            ! Remove contacts that are no longer active
+            !---------------------------------------------------------
+            do i2=1,MAX_COL
+               if (this%p(i1)%colId(i2).ne.0.and..not.col_visited(i2)) then
+                  this%p(i1)%colId(i2)=0
+                  this%p(i1)%delta_t(:,i2)=0.0_WP
+               end if
             end do
             
             ! Deal with dimensionality
@@ -540,17 +541,22 @@ contains
       !> Soft-sphere collision force between (r1,v1,w1,d1,m1) and virtual partner (r2,v2,w2,d2,m2).
       !> n12=(r2-r1)/|r2-r1| computed internally => points from particle toward partner.
       !> Wall/IB: set r2=contact point, d2=0, v2=w2=0, m2=huge => m_eff->m1, d_eff=0.5*d1.
-      subroutine col_force(p,r1,v1,w1,d1,m1,r2,v2,w2,d2,m2,kk,ee,collided)
+      subroutine col_force(p,r1,v1,w1,d1,m1,id2,r2,v2,w2,d2,m2,kk,ee,collided,contact_slot)
+        use messager, only: die
         use mathtools, only: cross_product
         type(part), intent(inout) :: p
         real(WP), dimension(3), intent(in) :: r1,v1,w1,r2,v2,w2
         real(WP), intent(in)  :: d1,m1,d2,m2,kk,ee
+        integer, intent(in) :: id2
+        integer, intent(out), optional :: contact_slot
         logical,  intent(out), optional :: collided
-        real(WP) :: d12,d_eff,rnv,r_influ,delta_n,rtv,m_eff
+        integer :: coli
+        real(WP) :: d12,d_eff,rnv,r_influ,delta_n,rtv,m_eff,k_t,eta_t,ft_norm,fn_norm
         real(WP), dimension(3) :: n12,v12,t12,f_n,f_t
         real(WP), parameter :: aclipnorm=1.0e-6_WP,acliptan=1.0e-9_WP,rcliptan=0.05_WP
         ! No collision yet
         if (present(collided)) collided=.false.
+        if (present(contact_slot)) contact_slot=0
         ! Get distance
         d12=norm2(r2-r1)
         ! Skip if particles are too close - likely self-collision
@@ -560,7 +566,7 @@ contains
         ! Get effective diameter, relative velocity, and relative normal velocity
         d_eff=0.5_WP*(d1+d2); v12=v1-v2; rnv=dot_product(v12,n12)
         ! Get influence radius
-        r_influ=min(abs(rnv)*dt,0.2_WP*d_eff)
+        r_influ=0.0_WP!min(abs(rnv)*dt,0.2_WP*d_eff)
         ! Get overlap
         delta_n=min(d_eff+r_influ-d12,this%clip_col*d_eff)
         ! Done if no overlap
@@ -569,21 +575,59 @@ contains
         if (present(collided)) collided=.true.
         ! Get effective mass
         m_eff=m1*m2/(m1+m2)
-        ! Get tangential velocity
-        t12=v12-rnv*n12+cross_product(0.5_WP*(d1*w1+d2*w2),n12)
         ! Get normal force
         f_n=(-m_eff*kk*delta_n-m_eff*ee*rnv)*n12
-        ! Get tangential force
+        ! Tangential force (does not compute for walls)
         f_t=0.0_WP
-        if (this%mu_f.gt.0.0_WP) then
-           rtv=sqrt(sum(t12*t12))
-           if (rnv*dt/d_eff.gt.aclipnorm) then
-              if (   rtv/rnv  .lt.rcliptan) rtv=0.0_WP
-           else
-              if (dt*rtv/d_eff.lt.acliptan) rtv=0.0_WP
+        if (id2.gt.0) then
+           ! Get tangential velocity
+           t12=v12-rnv*n12+cross_product(0.5_WP*(d1*w1+d2*w2),n12)
+           ! Find existing contact history
+           coli=findloc(p%colId,value=id2,dim=1)
+           ! Allocate new contact history if necessary
+           if (coli.eq.0) then
+              coli=findloc(p%colId,value=0,dim=1)
+              if (coli.eq.0) call die("[lpt collide] Too many particle contacts!")
+              p%colId(coli)=id2
+              p%delta_t(:,coli)=0.0_WP
            end if
-           if (rtv.gt.0.0_WP) f_t=-this%mu_f*norm2(f_n)*t12/rtv
+           if (present(contact_slot)) contact_slot=coli
+           ! Tangential spring-dashpot coefficients
+           k_t=this%alpha*m_eff*kk
+           eta_t=sqrt(this%alpha)*m_eff*ee
+           if (this%mu_f.gt.0.0_WP.and.k_t.gt.0.0_WP) then
+              ! Project previous tangential displacement onto new contact plane
+              p%delta_t(:,coli)=p%delta_t(:,coli)- &
+                   n12*dot_product(p%delta_t(:,coli),n12)
+              ! Integrate tangential displacement
+              p%delta_t(:,coli)=p%delta_t(:,coli)+t12*dt
+              ! Spring-dashpot force
+              f_t=-k_t*p%delta_t(:,coli)-eta_t*t12
+              ! Coulomb friction limit
+              ft_norm=norm2(f_t)
+              fn_norm=norm2(f_n)
+              if (ft_norm.gt.this%mu_f*fn_norm.and.ft_norm.gt.0.0_WP) then
+                 ! Limit tangential force
+                 f_t=this%mu_f*fn_norm*f_t/ft_norm
+                 ! Correct tangential displacement during sliding
+                 p%delta_t(:,coli)=-(f_t+eta_t*t12)/k_t
+              end if
+           else
+              ! No tangential friction
+              p%delta_t(:,coli)=0.0_WP
+           end if
         end if
+!!$        ! Get tangential force
+!!$        f_t=0.0_WP
+!!$        if (this%mu_f.gt.0.0_WP) then
+!!$           rtv=sqrt(sum(t12*t12))
+!!$           if (rnv*dt/d_eff.gt.aclipnorm) then
+!!$              if (   rtv/rnv  .lt.rcliptan) rtv=0.0_WP
+!!$           else
+!!$              if (dt*rtv/d_eff.lt.acliptan) rtv=0.0_WP
+!!$           end if
+!!$           if (rtv.gt.0.0_WP) f_t=-this%mu_f*norm2(f_n)*t12/rtv
+!!$        end if
         ! Increment accelerations on p(i1)
         p%Acol=p%Acol+(f_n+f_t)/m1
         p%Tcol=p%Tcol+cross_product(0.5_WP*d1*n12,f_t/m1)
@@ -1115,8 +1159,9 @@ contains
     ! Clean up
     deallocate(slip_x,slip_y,slip_z,Re,PTRS)
   end subroutine get_ptke
+  
 
-    !> Laplacian filtering operation
+  !> Laplacian filtering operation
     subroutine filter(this,A)
       implicit none
       class(lpt), intent(inout) :: this
@@ -1211,6 +1256,7 @@ contains
       deallocate(FX,FY,FZ)
 
     end subroutine filter
+
 
   !> Inject particles from a prescribed location with given mass flowrate
   !> Requires injection parameters to be set beforehand

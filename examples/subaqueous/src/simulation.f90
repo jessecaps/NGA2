@@ -12,6 +12,7 @@ module simulation
    use partmesh_class,    only: partmesh
    use event_class,       only: event
    use monitor_class,     only: monitor
+   use datafile_class,     only: datafile
    implicit none
    private
 
@@ -22,6 +23,11 @@ module simulation
    type(ddadi),       public :: vs
    type(lpt),         public :: lp
    type(sgsmodel),    public :: sgs
+
+   !> Provide a datafile and an event tracker for saving restarts
+   type(event)    :: save_evt
+   type(datafile) :: df
+   logical :: restarted
 
    !> Ensight postprocessing
    type(partmesh) :: pmesh
@@ -48,8 +54,7 @@ module simulation
    real(WP) :: visc,rho
 
    !> Channel forcing
-   real(WP) :: Ubulk,Wbulk
-   real(WP) :: meanU,meanW
+   real(WP) :: Ubulk,Wbulk,meanU,meanW,bforce
 
    !> Choose whether to solve fluid or not
    logical :: solve_fluid
@@ -59,6 +64,17 @@ module simulation
 
  contains
 
+    !> Function that localizes y+ boundary
+      function yp_locator(pg,i,j,k) result(isIn)
+         use pgrid_class, only: pgrid
+         class(pgrid), intent(in) :: pg
+         integer, intent(in) :: i,j,k
+         logical :: isIn
+         isIn=.false.
+         if (j.eq.pg%jmax+1) isIn=.true.
+       end function yp_locator
+
+       
    !> Specialized subroutine that outputs the velocity distribution
    subroutine postproc_vel()
       use string,    only: str_medium
@@ -117,6 +133,7 @@ module simulation
    !> Initialization of problem solver
    subroutine simulation_init
       use param, only: param_read
+      use string, only: str_medium
       implicit none
 
       ! Initialize time tracker with 2 subiterations
@@ -128,8 +145,50 @@ module simulation
          time%itmax=2
        end block initialize_timetracker
 
+
+       ! Handle restart/saves here
+       restart_and_save: block
+         character(len=str_medium) :: timestamp
+         ! Create event for saving restart files
+         save_evt=event(time,'Restart output')
+         call param_read('Restart output period',save_evt%tper)
+         ! Check if we are restarting
+         call param_read(tag='Restart from',val=timestamp,short='r',default='')
+         restarted=.false.; if (len_trim(timestamp).gt.0) restarted=.true.
+         if (restarted) then
+            ! If we are, read the name of the directory
+            call param_read('Restart from',timestamp,'r')
+            ! Read the datafile
+            df=datafile(pg=cfg,fdata='restart/data_'//trim(adjustl(timestamp)))
+         else
+            ! Prepare a new directory for storing files for restart
+            call execute_command_line('mkdir -p restart')
+            ! If we are not restarting, we will still need a datafile for saving restart files
+            df=datafile(pg=cfg,filename=trim(cfg%name),nval=3,nvar=4)
+            df%valname(1)='t'
+            df%valname(2)='dt'
+            df%valname(2)='bforce'
+            df%varname(1)='U'
+            df%varname(2)='V'
+            df%varname(3)='W'
+            df%varname(4)='P'
+         end if
+       end block restart_and_save
+
+
+       ! Revisit timetracker to adjust time and time step values if this is a restart
+       update_timetracker: block
+         if (restarted) then
+            call df%pullval(name='t' ,val=time%t )
+            call df%pullval(name='dt',val=time%dt)
+            time%told=time%t-time%dt
+         end if
+       end block update_timetracker
+       
+
        ! Create a low Mach flow solver with bconds
        create_flow_solver: block
+         use lowmach_class, only: slip
          ! Create flow solver
          fs=lowmach(cfg=cfg,name='Variable density low Mach NS')
          ! Assign constant density
@@ -138,6 +197,8 @@ module simulation
          call param_read('Dynamic viscosity',visc); fs%visc=visc
          ! Assign acceleration of gravity
          call param_read('Gravity',fs%gravity)
+         ! Define boundary conditions
+         call fs%add_bcond(name='top',type=slip,face='y',dir=+1,canCorrect=.false.,locator=yp_locator)
          ! Configure pressure solver
          ps=fft2d(cfg=cfg,name='Pressure',nst=7)
          ! Configure implicit velocity solver
@@ -178,6 +239,7 @@ module simulation
          real(WP) :: dp
          integer :: i,j,np,pcnt
          logical :: overlap
+         character(len=str_medium) :: timestamp
          ! Create solver
          lp=lpt(cfg=cfg,name='LPT')
          ! Get drag model from the input
@@ -188,75 +250,88 @@ module simulation
          ! Get number of particles from the input
          call param_read('Number of particles',np)
          ! Set filter scale
-         lp%filter_width=3.0_WP*dp
-         ! Maximum timestep size used for particles
-         call param_read('Particle timestep size',lp_dt_max,default=huge(1.0_WP))
-         lp_dt=lp_dt_max
-         if (lp%cfg%amRoot) then
-            call lp%resize(np)
-            ! Distribute particles
-            do i=1,np
-               ! Set the diameter
-               lp%p(i)%d=dp
-               ! Give position (avoid overlap)
-               overlap=.true.
-               do while(overlap)
-                  lp%p(i)%pos=[random_uniform(lp%cfg%x(lp%cfg%imin)+0.5_WP*dp,lp%cfg%x(lp%cfg%imax+1)-0.5_WP*dp),&
-                       &       random_uniform(lp%cfg%y(lp%cfg%jmin)+0.5_WP*dp,lp%cfg%y(lp%cfg%jmin)+0.75_WP*lp%cfg%yL),&
-                       &       random_uniform(lp%cfg%z(lp%cfg%kmin)+0.5_WP*dp,lp%cfg%z(lp%cfg%kmax+1)-0.5_WP*dp)]
-                  if (lp%cfg%nz.eq.1) lp%p(i)%pos(3)=lp%cfg%zm(lp%cfg%kmin_)
-                  overlap=.false.
-                  check: do j=1,i-1
-                     if (sqrt(sum((lp%p(i)%pos-lp%p(j)%pos)**2)).lt.0.5_WP*(lp%p(i)%d+lp%p(j)%d)) then
-                        overlap=.true.
-                        exit check
-                     end if
-                  end do check
-               end do
-               pcnt = int(real(i,WP)/real(np,WP)*100.0_WP)
-               if (mod(i,np/100).eq.0) print '(I3,A)', pcnt, '%'
-               ! Give id
-               lp%p(i)%id=int(i,8)
-               ! Give zero velocity
-               lp%p(i)%vel=0.0_WP
-               ! Give zero forces
-               lp%p(i)%Afluid=0.0_WP
-               lp%p(i)%Acol=0.0_WP
-               lp%p(i)%Tcol=0.0_WP
-               ! Locate the particle on the mesh
-               lp%p(i)%ind=lp%cfg%get_ijk_global(lp%p(i)%pos,[lp%cfg%imin,lp%cfg%jmin,lp%cfg%kmin])
-               ! Activate the particle
-               lp%p(i)%flag=0
-            end do
-         end if
-         call lp%sync()
-         ! Get initial particle volume fraction
-         call lp%update_VF()
+         call param_read('Filter width',lp%filter_width,default=3.0_WP*dp)
          ! Set collision timescale
          call param_read('Collision timescale',lp%tau_col,default=15.0_WP*time%dt)
          ! Set coefficient of restitution
          call param_read('Coefficient of restitution',lp%e_n)
          call param_read('Wall restitution',lp%e_w,default=lp%e_n)
          call param_read('Friction coefficient',lp%mu_f,default=0.0_WP)
+         call param_read('Tangential stiffness ratio',lp%alpha,default=1.0_WP)
          ! Set gravity
          call param_read('Gravity',lp%gravity)
-         if (lp%cfg%amRoot) then
-            print*,"===== Particle Setup Description ====="
-            print*,'Number of particles', np
+         ! Maximum timestep size used for particles
+         call param_read('Particle timestep size',lp_dt_max,default=huge(1.0_WP))
+         lp_dt=lp_dt_max
+         lp%implicit_filter=.false.
+         ! Initialize particles
+         if (restarted) then
+            call param_read('Restart from',timestamp,'r')
+            ! Read the part file
+            call lp%read(filename='restart/part_'//trim(adjustl(timestamp)))
+         else
+            if (lp%cfg%amRoot) then
+               call lp%resize(np)
+               ! Distribute particles
+               do i=1,np
+                  ! Set the diameter
+                  lp%p(i)%d=dp
+                  ! Give position (avoid overlap)
+                  overlap=.true.
+                  do while(overlap)
+                     lp%p(i)%pos=[random_uniform(lp%cfg%x(lp%cfg%imin)+0.5_WP*dp,lp%cfg%x(lp%cfg%imax+1)-0.5_WP*dp),&
+                          &       random_uniform(lp%cfg%y(lp%cfg%jmin)+0.5_WP*dp,lp%cfg%y(lp%cfg%jmin)+0.75_WP*lp%cfg%yL),&
+                          &       random_uniform(lp%cfg%z(lp%cfg%kmin)+0.5_WP*dp,lp%cfg%z(lp%cfg%kmax+1)-0.5_WP*dp)]
+                     if (lp%cfg%nz.eq.1) lp%p(i)%pos(3)=lp%cfg%zm(lp%cfg%kmin_)
+                     overlap=.false.
+                     check: do j=1,i-1
+                        if (sqrt(sum((lp%p(i)%pos-lp%p(j)%pos)**2)).lt.0.5_WP*(lp%p(i)%d+lp%p(j)%d)) then
+                           overlap=.true.
+                           exit check
+                        end if
+                     end do check
+                  end do
+                  pcnt = int(real(i,WP)/real(np,WP)*100.0_WP)
+                  if (mod(i,np/100).eq.0) print '(I3,A)', pcnt, '%'
+                  ! Give id
+                  lp%p(i)%id=int(i,8)
+                  ! Give zero velocity
+                  lp%p(i)%vel=0.0_WP
+                  ! Give zero forces
+                  lp%p(i)%Afluid=0.0_WP
+                  lp%p(i)%Acol=0.0_WP
+                  lp%p(i)%Tcol=0.0_WP
+                  ! Locate the particle on the mesh
+                  lp%p(i)%ind=lp%cfg%get_ijk_global(lp%p(i)%pos,[lp%cfg%imin,lp%cfg%jmin,lp%cfg%kmin])
+                  ! Activate the particle
+                  lp%p(i)%flag=0
+               end do
+            end if
+            call lp%sync()
+            if (lp%cfg%amRoot) then
+               print*,"===== Particle Setup Description ====="
+               print*,'Number of particles', np
+            end if
          end if
+         ! Get initial particle volume fraction
+         call lp%update_VF()
        end block initialize_lpt
 
 
       ! Create partmesh object for Lagrangian particle output
       create_pmesh: block
         integer :: i
-        pmesh=partmesh(nvar=1,nvec=1,name='lpt')
+        pmesh=partmesh(nvar=2,nvec=2,name='lpt')
         pmesh%varname(1)='diameter'
+        pmesh%varname(2)='ncontacts'
         pmesh%vecname(1)='velocity'
+        pmesh%vecname(2)='omega'
         call lp%update_partmesh(pmesh)
         do i=1,lp%np_
            pmesh%var(1,i)=lp%p(i)%d
+           pmesh%var(2,i)=real(count(lp%p(i)%colId.ne.0),WP)
            pmesh%vec(:,1,i)=lp%p(i)%vel
+           pmesh%vec(:,2,i)=lp%p(i)%angVel
         end do
       end block create_pmesh
 
@@ -265,23 +340,31 @@ module simulation
         use param, only: param_read
         ! If generating a bed of particles, don't solve the fluid
         call param_read('Solve fluid',solve_fluid,default=.true.)
-        ! Zero initial field
-        fs%U=0.0_WP; fs%V=0.0_WP; fs%W=0.0_WP
-        ! Initialize velocity based on specified bulk
-        call param_read('Ubulk',Ubulk)
-        call param_read('Wbulk',Wbulk,default=0.0_WP)
-        where (fs%umask.eq.0) fs%U=Ubulk
-        where (fs%wmask.eq.0) fs%W=Wbulk
-        meanU=Ubulk
-        meanW=Wbulk
+        ! Get initial field
+        if (restarted) then
+           call df%pullval(name='bforce',val=bforce)
+           call df%pullvar(name='U',var=fs%U)
+           call df%pullvar(name='V',var=fs%V)
+           call df%pullvar(name='W',var=fs%W)
+           call df%pullvar(name='P',var=fs%P)
+        else
+           fs%U=0.0_WP; fs%V=0.0_WP; fs%W=0.0_WP
+           call param_read('Ubulk',Ubulk)
+           call param_read('Wbulk',Wbulk,default=0.0_WP)
+           where (fs%umask.eq.0) fs%U=Ubulk
+           where (fs%wmask.eq.0) fs%W=Wbulk
+           meanU=Ubulk
+           meanW=Wbulk
+           bforce=0.0_WP
+        end if
         ! Set density from particle volume fraction and store initial density
         fs%rho=rho*(1.0_WP-lp%VF)
         rho0=rho
+        dRHOdt=0.0_WP
         ! Form momentum
         call fs%rho_multiply
         ! Apply all other boundary conditions
         call fs%interp_vel(Ui,Vi,Wi)
-        dRHOdt=0.0_WP
         call fs%get_div(drhodt=dRHOdt)
         ! Compute MFR through all boundary conditions
         call fs%get_mfr()
@@ -304,6 +387,7 @@ module simulation
          ! Add variables to output
          call ens_out%add_particle('particles',pmesh)
          call ens_out%add_vector('velocity',Ui,Vi,Wi)
+         call ens_out%add_scalar('pressure',fs%P)
          call ens_out%add_scalar('div',fs%div)
          call ens_out%add_scalar('viscosity',fs%visc)
          call ens_out%add_scalar('sgs_visc',sgs%visc)
@@ -371,6 +455,7 @@ module simulation
          call forcefile%add_column(time%t,'Time')
          call forcefile%add_column(meanU,'Bulk U')
          call forcefile%add_column(meanW,'Bulk W')
+         call forcefile%add_column(bforce,'Body force')
          call forcefile%write()
       end block create_monitor
       ! Create a specialized post-processing file
@@ -387,6 +472,7 @@ module simulation
 
      !> Time integrate our problem
      subroutine simulation_run
+       use string, only: str_medium
        implicit none
      
       ! Perform time integration
@@ -413,11 +499,12 @@ module simulation
 
          ! Particle update
          lpt: block
-           integer :: i
+           integer :: i,j,k
            real(WP) :: dt_done,mydt,cfl
-           ! Get fluid stress
+           ! Get fluid stress, add the body forcing
            resU=0.0_WP; resV=0.0_WP; resW=0.0_WP
            call fs%get_div_stress(resU,resV,resW)
+           resU=resU+bforce
            ! Get vorticity
            call fs%get_vorticity(vort)
            ! Get fluid acceleration
@@ -459,7 +546,7 @@ module simulation
          end do
          ! Update density based on particle volume fraction
          fs%RHO=rho*(1.0_WP-lp%VF)
-         !dRHOdt=(fs%RHO-fs%RHOold)/time%dtmid
+         dRHOdt=(fs%RHO-fs%RHOold)/time%dtmid
        end block lpt
 
          ! Turbulence modeling
@@ -528,6 +615,8 @@ module simulation
             end do
             call MPI_ALLREDUCE(myUvol,Uvol ,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
             call MPI_ALLREDUCE(myU   ,meanU,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr); meanU=meanU/Uvol
+            !where (fs%umask.eq.0) resU=resU+rho*(Ubulk-meanU)
+            bforce=rho*(Ubulk-meanU)/time%dtmid
             do k=fs%cfg%kmin_,fs%cfg%kmax_
                do j=fs%cfg%jmin_,fs%cfg%jmax_
                   do i=fs%cfg%imin_,fs%cfg%imax_
@@ -537,13 +626,14 @@ module simulation
             end do
             call MPI_ALLREDUCE(myWvol,Wvol ,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr)
             call MPI_ALLREDUCE(myW   ,meanW,1,MPI_REAL_WP,MPI_SUM,fs%cfg%comm,ierr); meanW=meanW/Wvol
+            !where (fs%wmask.eq.0) resW=resW+rho*(Wbulk-meanW)
             do k=fs%cfg%kmin_,fs%cfg%kmax_
                do j=fs%cfg%jmin_,fs%cfg%jmax_
                   do i=fs%cfg%imin_,fs%cfg%imax_
                      if (fs%wmask(i,j,k).eq.0) resW(i,j,k)=resW(i,j,k)+sum(fs%itpr_z(:,i,j,k)*fs%RHO(i,j,k-1:k))*(Wbulk-meanW)
                   end do
                end do
-            end do   
+            end do
           end block forcing
 
           ! Form implicit residuals
@@ -590,7 +680,9 @@ module simulation
               call lp%update_partmesh(pmesh)
               do i=1,lp%np_
                  pmesh%var(1,i)=lp%p(i)%d
+                 pmesh%var(2,i)=real(count(lp%p(i)%colId.ne.0),WP)
                  pmesh%vec(:,1,i)=lp%p(i)%vel
+                 pmesh%vec(:,2,i)=lp%p(i)%angVel
               end do
             end block update_pmesh
             call ens_out%write_data(time%t)
@@ -606,6 +698,25 @@ module simulation
 
          ! Specialized post-processing
          if (ppevt%occurs()) call postproc_vel()
+
+         ! Finally, see if it's time to save restart files
+         if (save_evt%occurs()) then
+            save_restart: block
+              character(len=str_medium) :: timestamp
+              ! Prefix for files
+              write(timestamp,'(es12.5)') time%t
+              ! Populate df and write it
+              call df%pushval(name='t' ,val=time%t     )
+              call df%pushval(name='dt',val=time%dt    )
+              call df%pushvar(name='U' ,var=fs%U       )
+              call df%pushvar(name='V' ,var=fs%V       )
+              call df%pushvar(name='W' ,var=fs%W       )
+              call df%pushvar(name='P' ,var=fs%P       )
+              call df%write(fdata='restart/data_'//trim(adjustl(timestamp)))
+              ! Write particle file
+              call lp%write(filename='restart/part_'//trim(adjustl(timestamp)))
+            end block save_restart
+         end if
 
       end do
 

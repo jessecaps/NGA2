@@ -62,7 +62,7 @@ contains
            do j=cfg%jmino_,cfg%jmaxo_
               do i=cfg%imino_,cfg%imaxo_
                  if (cfg%ym(j).lt.0.0_WP) cfg%VF(i,j,k)=0.0_WP
-                 if (cfg%ym(j).gt.cfg%yL) cfg%VF(i,j,k)=0.0_WP
+                 !if (cfg%ym(j).gt.cfg%yL) cfg%VF(i,j,k)=0.0_WP
               end do
            end do
         end do
