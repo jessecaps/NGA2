@@ -167,7 +167,7 @@ module simulation
             df=datafile(pg=cfg,filename=trim(cfg%name),nval=3,nvar=4)
             df%valname(1)='t'
             df%valname(2)='dt'
-            df%valname(2)='bforce'
+            df%valname(3)='bforce'
             df%varname(1)='U'
             df%varname(2)='V'
             df%varname(3)='W'
