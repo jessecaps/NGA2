@@ -708,6 +708,7 @@ module simulation
               ! Populate df and write it
               call df%pushval(name='t' ,val=time%t     )
               call df%pushval(name='dt',val=time%dt    )
+              call df%pushval(name='bforce',val=bforce )
               call df%pushvar(name='U' ,var=fs%U       )
               call df%pushvar(name='V' ,var=fs%V       )
               call df%pushvar(name='W' ,var=fs%W       )
