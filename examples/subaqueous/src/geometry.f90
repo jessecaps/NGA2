@@ -34,12 +34,39 @@ contains
          do i=1,nx+1
             x(i)=real(i-1,WP)/real(nx,WP)*Lx
          end do
-         do j=1,ny+1
-            y(j)=real(j-1,WP)/real(ny,WP)*Ly
-         end do
          do k=1,nz+1
             z(k)=real(k-1,WP)/real(nz,WP)*Lz-0.5_WP*Lz
          end do
+         ! Smoothly stretch grid in y using tanh mapping
+         ! dy ~ dx at y=0, transitioning to dy < dx above H
+         stretch: block
+           real(WP) :: Hb,dx,alpha,eta,dy_local,sum_dy
+           real(WP) :: dy(ny),scale
+           call param_read('y stretch start',Hb,default=0.0_WP)
+           if (Hb.gt.0.0_WP) then
+              dx    = Lx/real(nx,WP)
+              alpha = 4.0_WP/Hb
+              ! Prescribe local spacing as a function of physical y
+              do j=1,ny
+                 eta = (real(j,WP)-0.5_WP)/real(ny,WP)*Ly
+                 dy(j) = dx*(1.0_WP-0.25_WP*(1.0_WP+tanh(alpha*(eta-Hb))))
+              end do
+              ! Normalize to fit exactly in [0,Ly]
+              sum_dy = sum(dy)
+              scale = Ly/sum_dy
+              dy = scale*dy
+              ! Construct grid
+              y(1) = 0.0_WP
+              do j=1,ny
+                 y(j+1) = y(j) + dy(j)
+              end do
+           else
+              ! Uniform grid
+              do j=1,ny+1
+                 y(j)=real(j-1,WP)/real(ny,WP)*Ly
+              end do
+           end if
+         end block stretch
          ! General serial grid object
          grid=sgrid(coord=cartesian,no=2,x=x,y=y,z=z,xper=.true.,yper=.false.,zper=.true.,name='channel')
       end block create_grid

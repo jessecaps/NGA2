@@ -1162,16 +1162,22 @@ contains
   
 
   !> Laplacian filtering operation
-    subroutine filter(this,A)
+  subroutine filter(this,A)
+      use parallel, only: MPI_REAL_WP
+      use mpi_f08, only : MPI_ALLREDUCE,MPI_MIN,MPI_IN_PLACE
       implicit none
       class(lpt), intent(inout) :: this
       real(WP), dimension(this%cfg%imino_:,this%cfg%jmino_:,this%cfg%kmino_:), intent(inout) :: A     !< Needs to be (imino_:imaxo_,jmino_:jmaxo_,kmino_:kmaxo_)
-      real(WP) :: filter_coeff
-      integer :: i,j,k,n,nstep
-      real(WP), dimension(:,:,:), allocatable :: FX,FY,FZ
+      real(WP) :: filter_coeff,min_dx
+      integer :: i,j,k,n,nstep,ierr
+      real(WP), dimension(:,:,:), allocatable :: FX,FY,FZ,filter_coeff_x
 
+      ! Get minimum grid spacing
+      min_dx=min(minval(this%cfg%dx),minval(this%cfg%dy)); min_dx=min(min_dx,minval(this%cfg%dz))
+      call MPI_ALLREDUCE(MPI_IN_PLACE,min_dx,1,MPI_REAL_WP,MPI_MIN,this%cfg%comm,ierr)
+      
       ! Recompute filter coefficient
-      filter_coeff=max(this%filter_width**2-this%cfg%min_meshsize**2,0.0_WP)/(16.0_WP*log(2.0_WP))
+      filter_coeff=max(this%filter_width**2-min_dx**2,0.0_WP)/(16.0_WP*log(2.0_WP))
       if (filter_coeff.le.0.0_WP) return
 
       ! Allocate flux arrays
@@ -1226,7 +1232,7 @@ contains
          call this%cfg%sync(A)
 
       else  !< Apply filter explicitly
-         nstep=ceiling(6.0_WP*filter_coeff/this%cfg%min_meshsize**2)
+         nstep=ceiling(6.0_WP*filter_coeff/min_dx**2)
          filter_coeff=filter_coeff/real(nstep,WP)
          do n=1,nstep
             ! Diffusive flux of A

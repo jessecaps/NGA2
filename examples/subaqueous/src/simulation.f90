@@ -340,6 +340,9 @@ module simulation
         use param, only: param_read
         ! If generating a bed of particles, don't solve the fluid
         call param_read('Solve fluid',solve_fluid,default=.true.)
+        ! Get bulk velocity to force
+        call param_read('Ubulk',Ubulk)
+        call param_read('Wbulk',Wbulk,default=0.0_WP)
         ! Get initial field
         if (restarted) then
            call df%pullval(name='bforce',val=bforce)
@@ -349,8 +352,6 @@ module simulation
            call df%pullvar(name='P',var=fs%P)
         else
            fs%U=0.0_WP; fs%V=0.0_WP; fs%W=0.0_WP
-           call param_read('Ubulk',Ubulk)
-           call param_read('Wbulk',Wbulk,default=0.0_WP)
            where (fs%umask.eq.0) fs%U=Ubulk
            where (fs%wmask.eq.0) fs%W=Wbulk
            meanU=Ubulk
